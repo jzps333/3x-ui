@@ -899,6 +899,9 @@ func validateInboundBuildInput(inbound *model.Inbound) error {
 	if err := validateShadowsocksReality(inbound); err != nil {
 		return err
 	}
+	if err := validateVlessTestseed(inbound); err != nil {
+		return wirecodec.WithInboundConfigRejection(err, wirecodec.InboundValidationFailed)
+	}
 	if err := validateXhttpDownload(inbound.StreamSettings); err != nil {
 		return wirecodec.WithInboundConfigRejection(err, wirecodec.InboundValidationFailed)
 	}
@@ -910,6 +913,22 @@ func validateInboundBuildInput(inbound *model.Inbound) error {
 	}
 	if err := xray.CheckInboundCertFiles([]byte(inbound.StreamSettings)); err != nil {
 		return wirecodec.WithInboundConfigRejection(err, wirecodec.InboundTLSInvalid)
+	}
+	return nil
+}
+
+// validateVlessTestseed rejects a testseed, top level or in a clients/users entry, that
+// GenXrayInboundConfig would drop; 900.0 is accepted, as it is written back as 900 (#7693).
+func validateVlessTestseed(inbound *model.Inbound) error {
+	if inbound == nil || inbound.Protocol != model.VLESS {
+		return nil
+	}
+	settings := map[string]any{}
+	if err := json.Unmarshal([]byte(inbound.Settings), &settings); err != nil {
+		return fmt.Errorf("invalid VLESS settings: %w", err)
+	}
+	if _, err := xray.SanitizeVLESSTestseeds(settings); err != nil {
+		return fmt.Errorf("invalid VLESS settings: %w", err)
 	}
 	return nil
 }

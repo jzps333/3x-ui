@@ -30,6 +30,7 @@ import (
 	"github.com/xtls/xray-core/app/router"
 	routerService "github.com/xtls/xray-core/app/router/command"
 	statsService "github.com/xtls/xray-core/app/stats/command"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/platform/filesystem"
 	"github.com/xtls/xray-core/common/protocol"
@@ -1286,35 +1287,125 @@ func masqueUserPassword(user map[string]any) (string, error) {
 	return getRequiredUserString(user, "password")
 }
 
-// parseVLESSTestseed validates a VLESS testseed and rejects zero random bounds
-// at indices 1 or 3, which panic Xray-core's XtlsPadding via crypto/rand.Int.
+// parseVLESSTestseed returns the testseed Xray-core would apply, or nil when the core
+// falls back to its default or the seed could panic XtlsPadding (#7693).
 func parseVLESSTestseed(v any) []uint32 {
+	seed, err := decodeVLESSTestseed(v)
+	if err != nil || len(seed) < 4 {
+		return nil
+	}
+	return seed
+}
+
+// HealVLESSTestseeds applies SanitizeVLESSTestseeds to settings JSON, so a seed saved before
+// #7693 cannot panic the core and 900.0 reaches its []uint32 decode as 900.
+func HealVLESSTestseeds(settings string) (string, bool) {
+	if !strings.Contains(strings.ToLower(settings), "testseed") {
+		return settings, false
+	}
+	// Fast path: the core's own typed decode succeeds and every seed it would read is safe.
+	type seeded struct{ Testseed []uint32 }
+	var typed struct {
+		seeded
+		Clients, Users []seeded
+	}
+	if json.Unmarshal([]byte(settings), &typed) == nil {
+		healthy := true
+		for _, entry := range append(append(typed.Clients, typed.Users...), typed.seeded) {
+			_, err := decodeVLESSTestseed(entry.Testseed)
+			healthy = healthy && err == nil
+		}
+		if healthy {
+			return settings, false
+		}
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(settings), &parsed); err != nil {
+		return settings, false
+	}
+	if changed, _ := SanitizeVLESSTestseeds(parsed); !changed {
+		return settings, false
+	}
+	out, err := json.MarshalIndent(parsed, "", "  ")
+	if err != nil {
+		return settings, false
+	}
+	return string(out), true
+}
+
+// SanitizeVLESSTestseeds rewrites every testseed the core reads from VLESS settings (top level and
+// each clients/users entry; key case ignored) as integers, and drops one decodeVLESSTestseed rejects.
+func SanitizeVLESSTestseeds(settings map[string]any) (changed bool, firstErr error) {
+	sanitize := func(obj map[string]any, where string) {
+		for key, value := range obj {
+			if !strings.EqualFold(key, "testseed") || value == nil {
+				continue
+			}
+			changed = true
+			seed, err := decodeVLESSTestseed(value)
+			if err == nil {
+				obj[key] = seed
+				continue
+			}
+			delete(obj, key)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s%w", where, err)
+			}
+		}
+	}
+	sanitize(settings, "")
+	for key, value := range settings {
+		entries, ok := value.([]any)
+		if !ok || !strings.EqualFold(key, "clients") && !strings.EqualFold(key, "users") {
+			continue
+		}
+		for i, entry := range entries {
+			if obj, ok := entry.(map[string]any); ok {
+				sanitize(obj, fmt.Sprintf("%s[%d]: ", key, i))
+			}
+		}
+	}
+	return changed, firstErr
+}
+
+// decodeVLESSTestseed rejects a testseed the core cannot decode, or one that can make
+// XtlsPadding draw from a zero bound or produce a negative or int32-wrapped padding length.
+func decodeVLESSTestseed(v any) ([]uint32, error) {
 	var seed []uint32
 	switch arr := v.(type) {
+	case nil:
+		return nil, nil
+	case []uint32:
+		seed = append([]uint32(nil), arr...)
 	case []any:
-		if len(arr) < 4 {
-			return nil
-		}
 		seed = make([]uint32, len(arr))
 		for i, elem := range arr {
 			num, ok := asUint32(elem)
 			if !ok {
-				return nil
+				return nil, fmt.Errorf("testseed[%d] = %v is not an integer from 0 to %d", i, elem, uint32(math.MaxUint32))
 			}
 			seed[i] = num
 		}
-	case []uint32:
-		if len(arr) < 4 {
-			return nil
-		}
-		seed = append([]uint32(nil), arr...)
 	default:
-		return nil
+		return nil, fmt.Errorf("testseed must be an array of integers, got %T", v)
 	}
-	if seed[1] == 0 || seed[3] == 0 {
-		return nil
+	if len(seed) >= 4 && !vlessPaddingSafe(seed) {
+		return nil, fmt.Errorf("testseed %v can panic Xray-core's Vision padding", seed)
 	}
-	return seed
+	return seed, nil
+}
+
+// vlessPaddingSafe mirrors XtlsPadding's int32 maths: long padding only runs for content
+// shorter than int32(seed[0]), and ReshapeMultiBuffer caps that content at buf.Size-21.
+func vlessPaddingSafe(seed []uint32) bool {
+	if seed[1] == 0 || seed[3] == 0 || seed[3] > 1<<31 {
+		return false
+	}
+	if seed[0] == 0 || seed[0] > math.MaxInt32 {
+		return true
+	}
+	longestContent := min(seed[0]-1, buf.Size-21)
+	return uint64(seed[1]-1)+uint64(seed[2]) <= math.MaxInt32 && seed[2] >= longestContent
 }
 
 // asUint32 converts decoded JSON numbers (json.Number from UseNumber or float64)

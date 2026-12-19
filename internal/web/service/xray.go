@@ -856,6 +856,15 @@ func (s *XrayService) buildXrayConfig(db *gorm.DB, requireComplete, redactOpenVP
 			}
 		}
 
+		// GenXrayInboundConfig heals the testseed on every path; this pass adds the warning (#7693).
+		if inbound.Protocol == model.VLESS {
+			changed, err := xray.SanitizeVLESSTestseeds(settings)
+			mutated = mutated || changed
+			if err != nil {
+				logger.Warningf("Inbound %q: dropping testseed: %v", inbound.Tag, err)
+			}
+		}
+
 		if mutated {
 			modifiedSettings, err := json.MarshalIndent(settings, "", "  ")
 			if err != nil {

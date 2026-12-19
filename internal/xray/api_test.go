@@ -2,6 +2,7 @@ package xray
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/vless"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -352,6 +355,36 @@ func TestComputeHotDiffVLESSTestseedAndInheritance(t *testing.T) {
 	for _, email := range []string{"inherited@example.test", "short@example.test"} {
 		if got := gotByEmail[email].GetTestseed(); !slices.Equal(got, []uint32{800, 400, 800, 128}) {
 			t.Fatalf("%s got testseed=%v, want inherited [800 400 800 128]", email, got)
+		}
+	}
+}
+
+// TestVLESSTestseedRuleMatchesXtlsPadding drives the core's XtlsPadding at each seed's worst
+// content length; bounds of 1 make every random draw 0, so the result is deterministic (#7693).
+func TestVLESSTestseedRuleMatchesXtlsPadding(t *testing.T) {
+	for _, tc := range []struct {
+		seed    []uint32
+		content int32
+		long    bool
+	}{
+		{[]uint32{900, 1, 899, 1}, 899, true},
+		{[]uint32{900, 1, 898, 1}, 899, true},
+		{[]uint32{9000, 1, 8171, 1}, buf.Size - 21, true},
+		{[]uint32{9000, 1, 8170, 1}, buf.Size - 21, true},
+		{[]uint32{900, 1, 1 << 31, 1}, 0, true},
+		{[]uint32{1 << 31, 1, 0, 1}, buf.Size - 21, true},
+		{[]uint32{900, 0, 900, 1}, 0, true},
+		{[]uint32{900, 1, 900, 0}, 0, false},
+	} {
+		panicked := func() (panicked bool) {
+			defer func() { panicked = recover() != nil }()
+			b := buf.New()
+			b.Extend(tc.content)
+			proxy.XtlsPadding(b, 0, nil, tc.long, context.Background(), tc.seed).Release()
+			return false
+		}()
+		if _, err := decodeVLESSTestseed(tc.seed); (err == nil) == panicked {
+			t.Errorf("seed %v at content %d: rule error %v but XtlsPadding panicked=%v", tc.seed, tc.content, err, panicked)
 		}
 	}
 }

@@ -426,6 +426,9 @@ func (i *Inbound) GenXrayInboundConfig() *xray.InboundConfig {
 		if stripped, ok := StripVlessInboundEncryption(settings); ok {
 			settings = stripped
 		}
+		if healed, ok := xray.HealVLESSTestseeds(settings); ok {
+			settings = healed
+		}
 	case WireGuard:
 		if converted, ok := WireguardClientsToPeers(settings); ok {
 			settings = converted
