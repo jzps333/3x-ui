@@ -425,6 +425,18 @@ func vlessSettingsTestseed(rest []byte) []uint32 {
 	return parseVLESSTestseed(settings.Testseed)
 }
 
+// InboundVLESSTestseed reads a VLESS inbound's settings.testseed for users added
+// through the API, which skips the config loader that would apply it (#7692).
+func InboundVLESSTestseed(settings string) []uint32 {
+	return vlessSettingsTestseed([]byte(settings))
+}
+
+// UserWithVLESSTestseed returns user, or a copy with testseed when its own has
+// fewer than four values; the caller's map is never changed.
+func UserWithVLESSTestseed(user map[string]any, testseed []uint32) map[string]any {
+	return userWithInboundDefaults(user, "", testseed)
+}
+
 func userWithInboundDefaults(user map[string]any, cipher string, vlessTestseed []uint32) map[string]any {
 	needsCipher := cipher != ""
 	needsTestseed := len(vlessTestseed) >= 4 && len(parseVLESSTestseed(user["testseed"])) < 4

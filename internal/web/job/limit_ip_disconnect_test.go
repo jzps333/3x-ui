@@ -17,6 +17,8 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"github.com/xtls/xray-core/app/proxyman/command"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/proxy/vless"
 	"google.golang.org/grpc"
 	"gorm.io/gorm"
 )
@@ -91,9 +93,10 @@ func TestDisconnectClientTemporarilyAllowsHysteria(t *testing.T) {
 // operations it is asked for and runs onOp inside each, where another job would act.
 type fakeCoreAPI struct {
 	command.UnimplementedHandlerServiceServer
-	mu   sync.Mutex
-	ops  []string
-	onOp func(op string)
+	mu    sync.Mutex
+	ops   []string
+	added []*protocol.User
+	onOp  func(op string)
 }
 
 func (f *fakeCoreAPI) AlterInbound(_ context.Context, req *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
@@ -108,6 +111,9 @@ func (f *fakeCoreAPI) AlterInbound(_ context.Context, req *command.AlterInboundR
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ops = append(f.ops, op)
+	if add, ok := operation.(*command.AddUserOperation); ok {
+		f.added = append(f.added, add.User)
+	}
 	f.onOp(op)
 	return &command.AlterInboundResponse{}, nil
 }
@@ -185,5 +191,35 @@ func TestDisconnectClientTemporarilyDoesNotRestoreDroppedClient(t *testing.T) {
 				t.Fatalf("core saw %v, want %v", core.ops, tt.wantOps)
 			}
 		})
+	}
+}
+
+// The re-add goes through the API, not the config loader, so it must carry the
+// inbound's testseed itself, or the client runs on the core default (#7692).
+func TestDisconnectClientTemporarilyKeepsInboundTestseed(t *testing.T) {
+	const email = "testseed-probe"
+	setupIntegrationDB(t)
+	inbound := seedLinkedInboundWithClient(t, "testseed-probe-tag", email, 1)
+	if err := database.GetDB().Model(&model.ClientRecord{}).Where("email = ?", email).Update("enable", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	inbound.Settings = `{"clients":[],"decryption":"none","testseed":[900,500,900,256]}`
+	core := &fakeCoreAPI{onOp: func(string) {}}
+	startFakeCoreAPI(t, core)
+
+	clients := []model.Client{{Email: email, ID: "11111111-1111-1111-1111-111111111111", Flow: "xtls-rprx-vision", Enable: true}}
+	(&CheckClientIpJob{}).disconnectClientTemporarily(inbound, email, clients)
+
+	core.mu.Lock()
+	defer core.mu.Unlock()
+	if len(core.added) != 1 {
+		t.Fatalf("core saw %v, want one re-add", core.ops)
+	}
+	account, err := core.added[0].Account.GetInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := account.(*vless.Account).Testseed; !slices.Equal(got, []uint32{900, 500, 900, 256}) {
+		t.Fatalf("re-added testseed %v, want the inbound's [900 500 900 256]", got)
 	}
 }

@@ -820,6 +820,10 @@ func (j *CheckClientIpJob) disconnectClientTemporarily(inbound *model.Inbound, c
 		}
 	}
 
+	if protocol == "vless" {
+		clientConfig = xray.UserWithVLESSTestseed(clientConfig, xray.InboundVLESSTestseed(inbound.Settings))
+	}
+
 	// The core's RemoveUser clears its validator: a session already up keeps
 	// running, except a reverse vless client, which is skipped above.
 	err = xrayAPI.RemoveUser(inbound.Tag, clientEmail)
